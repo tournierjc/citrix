@@ -62,6 +62,9 @@ fn png_path() -> String {
 fn notify_path() -> String {
     format!("{}/citrix-clip-bridge-rs.notify", rundir())
 }
+fn log_path() -> String {
+    format!("{}/citrix-clip-bridge-rs.log", rundir())
+}
 
 fn log_init() {
     let ident = CString::new("citrix-clip-bridge-rs").unwrap();
@@ -75,6 +78,20 @@ fn log(msg: &str) {
         unsafe { libc::syslog(libc::LOG_INFO | libc::LOG_USER, c"%s".as_ptr(), c.as_ptr()) };
     }
     eprintln!("{msg}");
+    // Journal capture for this user unit has been unreliable; keep a bounded
+    // log in XDG_RUNTIME_DIR so paste failures can be diagnosed.
+    let path = log_path();
+    if fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = fs::write(&path, b"");
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{msg}");
+    }
 }
 
 fn hash_bytes(data: &[u8]) -> u64 {
@@ -407,7 +424,7 @@ impl Bridge {
 
     fn wfica_is_focused(&mut self) -> bool {
         if let Some((ts, cached)) = self.focus_cache {
-            if ts.elapsed() < Duration::from_millis(50) {
+            if ts.elapsed() < Duration::from_millis(20) {
                 return cached;
             }
         }
@@ -435,6 +452,14 @@ impl Bridge {
                 .conn
                 .set_selection_owner(NONE, self.atoms.clipboard, t);
             let _ = self.conn.flush();
+            // Stale last_x_time is silently ignored by X11 (ICCCM); retry
+            // with CurrentTime so we never stay stuck owning CLIPBOARD.
+            if t != CURRENT_TIME && self.we_own(self.atoms.clipboard) {
+                let _ = self
+                    .conn
+                    .set_selection_owner(NONE, self.atoms.clipboard, CURRENT_TIME);
+                let _ = self.conn.flush();
+            }
             self.released_at = Some(Instant::now());
         }
     }
@@ -455,12 +480,23 @@ impl Bridge {
             .conn
             .set_selection_owner(self.holder, self.atoms.clipboard, t);
         let _ = self.conn.flush();
+        // ICCCM: SetSelectionOwner silently fails if `t` is older than the
+        // selection's last-change time (common after being unfocused in a
+        // Wayland app). Retry with CurrentTime so the first paste works.
+        if !self.we_own(self.atoms.clipboard) && t != CURRENT_TIME {
+            let _ = self
+                .conn
+                .set_selection_owner(self.holder, self.atoms.clipboard, CURRENT_TIME);
+            let _ = self.conn.flush();
+        }
         if self.we_own(self.atoms.clipboard) {
             if t != 0 && t != CURRENT_TIME {
                 self.owned_at = t;
             } else if self.last_x_time != 0 {
                 self.owned_at = self.last_x_time;
             }
+        } else {
+            log("offer_selections: failed to acquire CLIPBOARD");
         }
     }
 
@@ -541,6 +577,7 @@ impl Bridge {
             self.offer_selections();
         }
         if !self.image_delivered {
+            self.schedule(Duration::from_millis(350), seq, TimerKind::Poke("350ms"));
             self.schedule(Duration::from_millis(800), seq, TimerKind::Poke("800ms"));
         }
         log(&format!(
@@ -612,11 +649,13 @@ impl Bridge {
         {
             return;
         }
-        if self.we_own(self.atoms.clipboard) {
-            return;
-        }
+        // Re-assert ownership with CurrentTime so XFixes notifies wfica
+        // without creating a SetSelectionOwner(NONE) gap that KWin can fill.
         log(&format!("c2h poke ({reason})"));
-        self.offer_selections();
+        let _ = self
+            .conn
+            .set_selection_owner(self.holder, self.atoms.clipboard, CURRENT_TIME);
+        let _ = self.conn.flush();
     }
 
     fn on_reassert(&mut self) {
@@ -717,9 +756,9 @@ impl Bridge {
         if self.host_offer && !self.dib.is_empty() {
             self.claim_for_citrix("focus");
         } else {
-            // Copy happened while we were unfocused and the cache was empty
-            // (or was dropped after a prior deliver). Pick up a pure image
-            // from Wayland now so paste in MSTSC still works.
+            // Pick up a genuinely new Wayland image copied while unfocused
+            // (e.g. if wl-paste --watch missed it). Never re-adopt an already
+            // delivered image on focus alone.
             self.adopt_wayland_image("focus");
         }
     }
@@ -1370,12 +1409,25 @@ impl Bridge {
         if file.is_none() && self.host_offer && !self.dib.is_empty() && self.image_echo_window() {
             return;
         }
-        // A copy that also carries plain text (browser, IDE, office) is a text
-        // copy with a rendered preview. Pushing its image into Citrix replaced
-        // the session clipboard with a picture nobody asked for.
-        if wayland_types().iter().any(|t| is_text_type(t)) {
+        // Browser/IDE copies often ship a preview image next to real text —
+        // those must stay text. Pure screenshots sometimes still list empty
+        // text MIME targets; prefer the image whenever text is absent/empty.
+        let types = wayland_types();
+        let has_text_mime = types.iter().any(|t| is_text_type(t));
+        let has_image_mime = types.iter().any(|t| is_image_type(t)) || file.is_some();
+        if has_text_mime && !has_image_mime {
             self.on_clipboard_without_image();
             return;
+        }
+        if has_text_mime && has_image_mime {
+            let text = fetch_wayland_text().unwrap_or_default();
+            if !text.is_empty() {
+                self.remember_text(text);
+                if self.host_offer && !self.dib.is_empty() {
+                    self.drop_image_offer("wayland text+image");
+                }
+                return;
+            }
         }
         let Some(png) = file.or_else(fetch_wayland_image) else {
             self.on_clipboard_without_image();
@@ -1477,21 +1529,33 @@ impl Bridge {
         }
     }
 
-    /// Pull a pure Wayland image into the host offer (no text MIME). Used on
-    /// focus when the cache was dropped after a prior deliver, and as a
-    /// fallback when wl-paste --watch already fired while unfocused.
+    /// Pull a Wayland image into the host offer. Used on focus when the cache
+    /// was dropped after a prior deliver, and when wl-paste --watch already
+    /// fired while unfocused. Skips only when real text accompanies the image.
     fn adopt_wayland_image(&mut self, reason: &str) {
         if self.host_offer && !self.dib.is_empty() {
             return;
         }
-        if wayland_types().iter().any(|t| is_text_type(t)) {
+        let types = wayland_types();
+        let has_text_mime = types.iter().any(|t| is_text_type(t));
+        let has_image_mime = types.iter().any(|t| is_image_type(t));
+        if has_text_mime && !has_image_mime {
             return;
+        }
+        if has_text_mime {
+            let text = fetch_wayland_text().unwrap_or_default();
+            if !text.is_empty() {
+                return;
+            }
         }
         let Some(png) = fetch_wayland_image() else {
             return;
         };
         let hash = hash_bytes(&png);
-        if hash == self.last_hash && self.echo_suppress_active() {
+        // Never re-adopt an already-delivered image on focus alone — that
+        // re-pushes the same DIB into VDCLIP on every Alt-Tab. An explicit
+        // re-copy fires wl-paste --watch -> ingest_png() instead.
+        if hash == self.last_hash {
             return;
         }
         if !self.wfica_running() {
@@ -1834,6 +1898,13 @@ fn is_text_type(mime: &str) -> bool {
         || mime == "TEXT"
 }
 
+fn is_image_type(mime: &str) -> bool {
+    mime.starts_with("image/")
+        || mime == "PIXMAP"
+        || mime == "image/x-bmp"
+        || mime == "image/x-MS-bmp"
+}
+
 /// Probe Wayland for any image MIME Citrix might need. Used when the
 /// untyped `wl-paste --watch` fires (covers jpeg/webp/bmp, not just png).
 fn fetch_wayland_image() -> Option<Vec<u8>> {
@@ -1981,7 +2052,7 @@ fn run_loop(br: &mut Bridge, notify_fd: RawFd) -> i32 {
                 revents: 0,
             },
         ];
-        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 100) };
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 40) };
         if n < 0 {
             continue; // EINTR from the quit signal, or transient
         }
@@ -2026,7 +2097,7 @@ fn run_loop(br: &mut Bridge, notify_fd: RawFd) -> i32 {
             br.poll_wfica_export();
         }
         if now >= next_focus {
-            next_focus = now + Duration::from_millis(100);
+            next_focus = now + Duration::from_millis(40);
             br.poll_focus();
         }
         if br.pull.as_ref().is_some_and(|p| now >= p.deadline) {
@@ -2261,6 +2332,9 @@ mod tests {
         assert!(is_text_type("UTF8_STRING"));
         assert!(!is_text_type("text/html"));
         assert!(!is_text_type("image/png"));
+        assert!(is_image_type("image/png"));
+        assert!(is_image_type("image/jpeg"));
+        assert!(!is_image_type("text/plain"));
     }
 
     #[test]
